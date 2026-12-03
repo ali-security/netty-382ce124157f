@@ -30,6 +30,7 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
@@ -40,6 +41,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class OcspServerCertificateValidatorTest extends AbstractOcspTest {
 
+    @Disabled("Sealed build: validates the live netty.io certificate over OCSP, and that certificate no longer"
+            + " carries an OCSP responder URL")
     @Test
     void connectUsingHttpAndValidateCertificateUsingOcspTest() throws Exception {
         final AtomicBoolean ocspStatus = new AtomicBoolean();

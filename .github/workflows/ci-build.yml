@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class names to run instead of the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,15 +39,43 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 48
     strategy:
+      fail-fast: false
       matrix:
+        # The upstream linux-x86_64-java11 leg (docker-compose `build` service) runs the whole
+        # reactor's tests in one job, which does not fit the fork's 50-minute run budget. It is
+        # sharded here by module: every shard runs the same maven flags as the `build` service,
+        # first installing the shard's dependencies with -DskipTests, then running the tests of
+        # its own modules. The last shard takes every module not named by the others, so the
+        # shards together still run the full suite plus the testsuite-shading integration test.
+        # The upstream linux-x86_64-java11-boringssl-snapshot leg is dropped: it resolves
+        # netty-tcnative 2.0.78.Final-SNAPSHOT, which is no longer published.
         include:
-          - setup: linux-x86_64-java11
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+          - setup: linux-x86_64-java11-core
+            prebuild: "-pl common,buffer,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,resolver,transport,dev-tools,jfr-stub,varhandle-stub -am"
+            modules: "common,buffer,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,resolver,transport,dev-tools,jfr-stub,varhandle-stub"
+            post: ""
+          - setup: linux-x86_64-java11-handler
+            prebuild: "-pl handler,handler-proxy,handler-ssl-ocsp,pkitesting,transport-sctp,transport-udt,transport-rxtx -am"
+            modules: "handler,handler-proxy,handler-ssl-ocsp,pkitesting,transport-sctp,transport-udt,transport-rxtx"
+            post: ""
+          - setup: linux-x86_64-java11-codecs
+            prebuild: "-pl codec-http,codec-socks,codec-mqtt,codec-dns,codec-haproxy,codec-memcache,codec-redis,codec-smtp,codec-stomp,codec-xml,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos -am"
+            modules: "codec-http,codec-socks,codec-mqtt,codec-dns,codec-haproxy,codec-memcache,codec-redis,codec-smtp,codec-stomp,codec-xml,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos"
+            post: ""
+          - setup: linux-x86_64-java11-http2-quic
+            prebuild: "-pl codec-http2,codec-classes-quic,codec-native-quic,codec-http3 -am"
+            modules: "codec-http2,codec-classes-quic,codec-native-quic,codec-http3"
+            post: ""
+          - setup: linux-x86_64-java11-native-transports
+            prebuild: "-pl transport-native-unix-common,transport-native-unix-common-tests,transport-classes-epoll,transport-native-epoll,transport-classes-io_uring,transport-native-io_uring,transport-classes-kqueue,transport-native-kqueue -am"
+            modules: "transport-native-unix-common,transport-native-unix-common-tests,transport-classes-epoll,transport-native-epoll,transport-classes-io_uring,transport-native-io_uring,transport-classes-kqueue,transport-native-kqueue"
+            post: ""
+          - setup: linux-x86_64-java11-testsuites
+            prebuild: ""
+            modules: "!common,!buffer,!codec-base,!codec-compression,!codec-protobuf,!codec-marshalling,!codec,!resolver,!transport,!dev-tools,!jfr-stub,!varhandle-stub,!handler,!handler-proxy,!handler-ssl-ocsp,!pkitesting,!transport-sctp,!transport-udt,!transport-rxtx,!codec-http,!codec-socks,!codec-mqtt,!codec-dns,!codec-haproxy,!codec-memcache,!codec-redis,!codec-smtp,!codec-stomp,!codec-xml,!resolver-dns,!resolver-dns-classes-macos,!resolver-dns-native-macos,!codec-http2,!codec-classes-quic,!codec-native-quic,!codec-http3,!transport-native-unix-common,!transport-native-unix-common-tests,!transport-classes-epoll,!transport-native-epoll,!transport-classes-io_uring,!transport-native-io_uring,!transport-classes-kqueue,!transport-native-kqueue"
+            post: "cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Dduplicate-finder.skip=true"
 
     name: ${{ matrix.setup }}
     steps:
@@ -57,7 +84,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -66,22 +92,53 @@ jobs:
             cache-maven-
 
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        run: docker compose -f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: |
+          FLAGS="-Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Dduplicate-finder.skip=true"
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            TESTS="-Dtest=$(echo '${{ inputs.test-filter }}' | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+            POST="true"
+          else
+            TESTS=""
+            POST="${{ matrix.post }}"
+            [ -n "$POST" ] || POST="true"
+          fi
+          docker compose -f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run -e CI=true build /bin/bash -cl "
+            ./mvnw -B -ntp clean install -DskipTests=true ${{ matrix.prebuild }} $FLAGS &&
+            ./mvnw -B -ntp install -pl '${{ matrix.modules }}' $TESTS $FLAGS &&
+            $POST
+          " | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Report test totals and skipped tests
+        if: ${{ always() }}
+        run: |
+          python3 .github/scripts/report_skipped_tests.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
+      - name: Upload netty-handler jars
+        if: ${{ matrix.setup == 'linux-x86_64-java11-handler' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          path: |
+            handler/target/netty-handler-*.jar
+            !handler/target/netty-handler-*-sources.jar
+            !handler/target/netty-handler-*-test-sources.jar
+            !handler/target/netty-handler-*-javadoc.jar
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
